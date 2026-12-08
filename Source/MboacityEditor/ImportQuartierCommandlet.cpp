@@ -505,6 +505,21 @@ int32 UImportQuartierCommandlet::Main(const FString& Params)
 	ALandscape* Paysage = Monde->SpawnActor<ALandscape>(Relief.Position, FRotator::ZeroRotator);
 	Paysage->SetActorRelativeScale3D(Relief.Echelle);
 	Paysage->SetActorLabel(FString::Printf(TEXT("Relief_%s"), *Quartier));
+
+	// Surfaces réalistes créées par Tools/creer_surfaces.py : utilisées si elles existent, sinon blocage.
+	const FString DossierSurfaces = DossierQuartier / TEXT("Surfaces");
+	auto ChargerSurface = [&DossierSurfaces](const FString& Nom) -> UMaterialInterface*
+	{
+		const FString Chemin = DossierSurfaces / Nom + TEXT(".") + Nom;
+		return FPackageName::DoesPackageExist(DossierSurfaces / Nom) ? LoadObject<UMaterialInterface>(nullptr, *Chemin) : nullptr;
+	};
+	UMaterialInterface* SurfaceSol = ChargerSurface(FString::Printf(TEXT("M_Sol_%s"), *Quartier));
+	UMaterialInterface* SurfaceBitume = ChargerSurface(TEXT("MI_Route_Bitume"));
+	UMaterialInterface* SurfaceTerre = ChargerSurface(TEXT("MI_Route_Terre"));
+	if (SurfaceSol)
+	{
+		Paysage->LandscapeMaterial = SurfaceSol;
+	}
 	{
 		TMap<FGuid, TArray<uint16>> HauteursParCalque;
 		HauteursParCalque.Add(FGuid(), Relief.Hauteurs);
@@ -545,7 +560,9 @@ int32 UImportQuartierCommandlet::Main(const FString& Params)
 				continue;
 			}
 			const FString Nom = FString::Printf(TEXT("SM_Route_%02d_%s"), i, *Type);
-			UStaticMesh* Maillage = CreerMaillage(DossierBlocage / TEXT("Routes"), Nom, Constructeur, MateriauRoute, Paquets);
+			// Voies de quartier en terre, axes secondaires et tertiaires bitumés.
+			UMaterialInterface* Surface = (Type == TEXT("residential")) ? SurfaceTerre : SurfaceBitume;
+			UStaticMesh* Maillage = CreerMaillage(DossierBlocage / TEXT("Routes"), Nom, Constructeur, Surface ? Surface : MateriauRoute, Paquets);
 			PoserMaillage(Monde, Maillage, Pivot, FString::Printf(TEXT("Route_%02d_%s"), i, *Type), *(RacineOutliner / TEXT("Routes")));
 			++NbRoutes;
 		}

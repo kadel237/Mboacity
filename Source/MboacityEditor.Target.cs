@@ -10,6 +10,6 @@ public class MboacityEditorTarget : TargetRules
 		Type = TargetType.Editor;
 		DefaultBuildSettings = BuildSettingsVersion.V7;
 
-		ExtraModuleNames.AddRange( new string[] { "Mboacity" } );
+		ExtraModuleNames.AddRange( new string[] { "Mboacity", "MboacityEditor" } );
 	}
 }

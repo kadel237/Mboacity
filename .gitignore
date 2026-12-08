@@ -1,0 +1,26 @@
+# Unreal Engine : fichiers générés
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+Build/
+Plugins/**/Binaries/
+Plugins/**/Intermediate/
+
+# Visual Studio / Rider
+.vs/
+.idea/
+*.sln
+*.slnx
+*.suo
+*.user
+*.VC.db
+*.opensdf
+*.sdf
+
+# Contenu personnel de l'éditeur
+Content/Developers/
+Content/Collections/
+
+# Réglages locaux de Claude Code
+.claude/settings.local.json

@@ -38,6 +38,8 @@ namespace ImportQuartier
 	/** Pas d'échantillonnage le long d'une route, et nombre de bandes en travers : la chaussée suit le relief. */
 	constexpr double PasRouteCm = 200.0;
 	constexpr int32 BandesRoute = 4;
+	/** Débord et profondeur de la jupe qui ferme les rives de la chaussée. */
+	constexpr double JupeRouteCm = 20.0;
 
 	/** La chaussée est posée juste au-dessus du relief ; les routes principales passent au-dessus des autres aux carrefours. */
 	double SureleveRoute(const FString& Type)
@@ -305,13 +307,14 @@ namespace ImportQuartier
 		return Acteur;
 	}
 
-	/** Ruban de chaussée drapé sur le relief, en coordonnées locales à Pivot. */
-	void ConstruireRoute(const TArray<FVector>& Trace, double Largeur, double Sureleve, const FRelief& Relief, const FVector& Pivot, FConstructeurMaillage& Constructeur)
+	bool EstBoucle(const TArray<FVector>& Trace)
 	{
-		const bool bBoucle = Trace.Num() > 3 && FVector::DistSquared2D(Trace[0], Trace.Last()) < 1.0;
+		return Trace.Num() > 3 && FVector::DistSquared2D(Trace[0], Trace.Last()) < 1.0;
+	}
 
-		// Rééchantillonnage régulier de l'axe.
-		TArray<FVector2D> Axe;
+	/** Rééchantillonnage régulier de l'axe d'une route. */
+	void Reechantillonner(const TArray<FVector>& Trace, TArray<FVector2D>& Axe)
+	{
 		for (int32 i = 0; i + 1 < Trace.Num(); ++i)
 		{
 			const FVector2D A(Trace[i]);
@@ -323,6 +326,222 @@ namespace ImportQuartier
 			}
 		}
 		Axe.Add(FVector2D(Trace.Last()));
+	}
+
+	/** Emprise d'un bâtiment : sommets sans doublon, aire signée positive. Renvoie faux si elle est dégénérée. */
+	bool LireEmprise(const TSharedPtr<FJsonObject>& Batiment, TArray<FVector2D>& Emprise, double& Sommet)
+	{
+		TArray<FVector> Points;
+		if (!LirePoints(Batiment, TEXT("points"), Points))
+		{
+			return false;
+		}
+		Sommet = -UE_BIG_NUMBER;
+		for (const FVector& P : Points)
+		{
+			const FVector2D Q(P);
+			if (Emprise.Num() == 0 || !Emprise.Last().Equals(Q, 1.0))
+			{
+				Emprise.Add(Q);
+			}
+			Sommet = FMath::Max(Sommet, P.Z);
+		}
+		if (Emprise.Num() > 1 && Emprise[0].Equals(Emprise.Last(), 1.0))
+		{
+			Emprise.Pop();
+		}
+		if (Emprise.Num() < 3)
+		{
+			return false;
+		}
+		if (AireSignee(Emprise) < 0.0)
+		{
+			Algo::Reverse(Emprise);
+		}
+		return true;
+	}
+
+	/**
+	 * Terrassement : aplanit le relief sous les routes (profil en long lissé, profil en travers plat)
+	 * et sous les bâtiments (plateforme à l'altitude du sol), avec un talus de raccord au terrain naturel.
+	 */
+	struct FTerrassement
+	{
+		/** Accotement plat de part et d'autre de la chaussée, puis talus. */
+		static constexpr double AccotementCm = 60.0;
+		static constexpr double TalusRouteCm = 350.0;
+		/** Bande plate autour des murs, puis talus. */
+		static constexpr double MargeBatimentCm = 120.0;
+		static constexpr double TalusBatimentCm = 300.0;
+
+		FRelief& Relief;
+		TArray<double> Somme;
+		TArray<double> SommePoids;
+		TArray<float> PoidsMax;
+
+		explicit FTerrassement(FRelief& InRelief) : Relief(InRelief)
+		{
+			Somme.SetNumZeroed(Relief.Hauteurs.Num());
+			SommePoids.SetNumZeroed(Relief.Hauteurs.Num());
+			PoidsMax.SetNumZeroed(Relief.Hauteurs.Num());
+		}
+
+		static double Poids(double Distance, double Coeur, double Talus)
+		{
+			if (Distance <= Coeur) { return 1.0; }
+			if (Distance >= Coeur + Talus) { return 0.0; }
+			const double T = (Distance - Coeur) / Talus;
+			return 1.0 - T * T * (3.0 - 2.0 * T);
+		}
+
+		/** Parcourt les sommets du relief dont la position tombe dans le rectangle donné, élargi de Marge. */
+		template <typename TFonction>
+		void PourChaqueSommet(const FBox2D& Boite, double Marge, TFonction&& Fonction)
+		{
+			const int32 U0 = FMath::Max(0, FMath::FloorToInt32((Boite.Min.X - Marge - Relief.Position.X) / Relief.Echelle.X));
+			const int32 U1 = FMath::Min(Relief.Taille - 1, FMath::CeilToInt32((Boite.Max.X + Marge - Relief.Position.X) / Relief.Echelle.X));
+			const int32 V0 = FMath::Max(0, FMath::FloorToInt32((Boite.Min.Y - Marge - Relief.Position.Y) / Relief.Echelle.Y));
+			const int32 V1 = FMath::Min(Relief.Taille - 1, FMath::CeilToInt32((Boite.Max.Y + Marge - Relief.Position.Y) / Relief.Echelle.Y));
+			for (int32 V = V0; V <= V1; ++V)
+			{
+				for (int32 U = U0; U <= U1; ++U)
+				{
+					Fonction(V * Relief.Taille + U, FVector2D(Relief.Position.X + U * Relief.Echelle.X, Relief.Position.Y + V * Relief.Echelle.Y));
+				}
+			}
+		}
+
+		void Voter(int32 Indice, double Cible, double P)
+		{
+			if (P <= 0.0)
+			{
+				return;
+			}
+			// Puissance 4 : le coeur d'un ouvrage l'emporte sur le talus d'un voisin.
+			const double Voix = P * P * P * P;
+			Somme[Indice] += Voix * Cible;
+			SommePoids[Indice] += Voix;
+			PoidsMax[Indice] = FMath::Max(PoidsMax[Indice], float(P));
+		}
+
+		void Route(const TArray<FVector>& Trace, double Largeur)
+		{
+			TArray<FVector2D> Axe;
+			Reechantillonner(Trace, Axe);
+			if (Axe.Num() < 2)
+			{
+				return;
+			}
+			const bool bBoucle = EstBoucle(Trace);
+
+			// Profil en long : le relief naturel sur l'axe, lissé pour gommer les bosses.
+			TArray<double> Profil;
+			for (const FVector2D& P : Axe)
+			{
+				Profil.Add(Relief.Altitude(P.X, P.Y));
+			}
+			for (int32 Passe = 0; Passe < 6; ++Passe)
+			{
+				TArray<double> Lisse = Profil;
+				const int32 N = Profil.Num();
+				for (int32 i = 0; i < N; ++i)
+				{
+					int32 Avant = i - 1;
+					int32 Apres = i + 1;
+					if (bBoucle)
+					{
+						Avant = (i == 0) ? N - 2 : Avant;
+						Apres = (i == N - 1) ? 1 : Apres;
+					}
+					else if (i == 0 || i == N - 1)
+					{
+						continue; // les extrémités restent sur le terrain naturel
+					}
+					Lisse[i] = 0.25 * Profil[Avant] + 0.5 * Profil[i] + 0.25 * Profil[Apres];
+				}
+				Profil = MoveTemp(Lisse);
+			}
+
+			const double Coeur = Largeur * 0.5 + AccotementCm;
+			for (int32 i = 0; i + 1 < Axe.Num(); ++i)
+			{
+				const FVector2D A = Axe[i];
+				const FVector2D AB = Axe[i + 1] - A;
+				const double Longueur2 = AB.SizeSquared();
+				if (Longueur2 < UE_SMALL_NUMBER)
+				{
+					continue;
+				}
+				FBox2D Boite(ForceInit);
+				Boite += A;
+				Boite += Axe[i + 1];
+				PourChaqueSommet(Boite, Coeur + TalusRouteCm, [&](int32 Indice, const FVector2D& P)
+				{
+					const double T = FMath::Clamp(FVector2D::DotProduct(P - A, AB) / Longueur2, 0.0, 1.0);
+					const double Distance = FVector2D::Distance(P, A + AB * T);
+					Voter(Indice, FMath::Lerp(Profil[i], Profil[i + 1], T), Poids(Distance, Coeur, TalusRouteCm));
+				});
+			}
+		}
+
+		void Batiment(const TArray<FVector2D>& Emprise, double Sol)
+		{
+			FBox2D Boite(ForceInit);
+			for (const FVector2D& P : Emprise)
+			{
+				Boite += P;
+			}
+			PourChaqueSommet(Boite, MargeBatimentCm + TalusBatimentCm, [&](int32 Indice, const FVector2D& P)
+			{
+				bool bDedans = false;
+				double Distance2 = UE_BIG_NUMBER;
+				for (int32 i = 0; i < Emprise.Num(); ++i)
+				{
+					const FVector2D& A = Emprise[i];
+					const FVector2D& B = Emprise[(i + 1) % Emprise.Num()];
+					if ((A.Y > P.Y) != (B.Y > P.Y) && P.X < A.X + (B.X - A.X) * (P.Y - A.Y) / (B.Y - A.Y))
+					{
+						bDedans = !bDedans;
+					}
+					const FVector2D AB = B - A;
+					const double T = FMath::Clamp(FVector2D::DotProduct(P - A, AB) / FMath::Max(AB.SizeSquared(), UE_SMALL_NUMBER), 0.0, 1.0);
+					Distance2 = FMath::Min(Distance2, FVector2D::DistSquared(P, A + AB * T));
+				}
+				Voter(Indice, Sol, Poids(bDedans ? 0.0 : FMath::Sqrt(Distance2), MargeBatimentCm, TalusBatimentCm));
+			});
+		}
+
+		/** Écrit le relief terrassé dans la heightmap et journalise l'ampleur des mouvements de terre. */
+		void Appliquer()
+		{
+			const double CmParUnite = Relief.Echelle.Z / 128.0;
+			int32 NbModifies = 0;
+			double Deblai = 0.0;
+			double Remblai = 0.0;
+			for (int32 i = 0; i < Relief.Hauteurs.Num(); ++i)
+			{
+				if (PoidsMax[i] <= 0.f)
+				{
+					continue;
+				}
+				const double Naturel = Relief.Position.Z + (double(Relief.Hauteurs[i]) - 32768.0) * CmParUnite;
+				const double Final = FMath::Lerp(Naturel, Somme[i] / SommePoids[i], double(PoidsMax[i]));
+				Deblai = FMath::Max(Deblai, Naturel - Final);
+				Remblai = FMath::Max(Remblai, Final - Naturel);
+				Relief.Hauteurs[i] = uint16(FMath::Clamp(FMath::RoundToInt32(32768.0 + (Final - Relief.Position.Z) / CmParUnite), 0, 65535));
+				++NbModifies;
+			}
+			UE_LOG(LogImportQuartier, Display, TEXT("Terrassement : %d sommets modifiés, déblai maximal %.0f cm, remblai maximal %.0f cm."), NbModifies, Deblai, Remblai);
+		}
+	};
+
+	/** Ruban de chaussée drapé sur le relief, en coordonnées locales à Pivot. */
+	void ConstruireRoute(const TArray<FVector>& Trace, double Largeur, double Sureleve, const FRelief& Relief, const FVector& Pivot, FConstructeurMaillage& Constructeur)
+	{
+		const bool bBoucle = EstBoucle(Trace);
+
+		TArray<FVector2D> Axe;
+		Reechantillonner(Trace, Axe);
 		if (Axe.Num() < 2)
 		{
 			return;
@@ -330,6 +549,7 @@ namespace ImportQuartier
 
 		// Profils en travers : BandesRoute + 1 points, chacun posé sur le relief.
 		TArray<TArray<FVector>> Profils;
+		TArray<FVector2D> TraversParProfil;
 		TArray<double> Abscisses;
 		double Abscisse = 0.0;
 		for (int32 i = 0; i < Axe.Num(); ++i)
@@ -354,6 +574,7 @@ namespace ImportQuartier
 				Abscisse += FVector2D::Distance(Axe[i - 1], Axe[i]);
 			}
 			Abscisses.Add(Abscisse);
+			TraversParProfil.Add(Travers);
 
 			TArray<FVector>& Profil = Profils.AddDefaulted_GetRef();
 			for (int32 b = 0; b <= BandesRoute; ++b)
@@ -373,6 +594,21 @@ namespace ImportQuartier
 				const float V1 = float(Abscisses[i + 1] / Largeur);
 				Constructeur.Quadrilatere(Profils[i][b], Profils[i][b + 1], Profils[i + 1][b + 1], Profils[i + 1][b], FVector::UpVector,
 					FVector2f(U0, V0), FVector2f(U1, V0), FVector2f(U1, V1), FVector2f(U0, V1));
+			}
+
+			// Rives : une jupe qui plonge dans le sol, pour que la chaussée ne paraisse pas flotter.
+			for (int32 Cote = 0; Cote < 2; ++Cote)
+			{
+				const double Sens = (Cote == 0) ? -1.0 : 1.0;
+				const int32 b = (Cote == 0) ? 0 : BandesRoute;
+				const FVector Dehors0(TraversParProfil[i] * Sens, 0.0);
+				const FVector Dehors1(TraversParProfil[i + 1] * Sens, 0.0);
+				const FVector Chute(0.0, 0.0, -(Sureleve + JupeRouteCm));
+				const float U = float(Cote);
+				const float V0 = float(Abscisses[i] / Largeur);
+				const float V1 = float(Abscisses[i + 1] / Largeur);
+				Constructeur.Quadrilatere(Profils[i][b], Profils[i + 1][b], Profils[i + 1][b] + Dehors1 * JupeRouteCm + Chute, Profils[i][b] + Dehors0 * JupeRouteCm + Chute,
+					Dehors0 + FVector::UpVector, FVector2f(U, V0), FVector2f(U, V1), FVector2f(U, V1), FVector2f(U, V0));
 			}
 		}
 	}
@@ -485,6 +721,37 @@ int32 UImportQuartierCommandlet::Main(const FString& Params)
 	Relief.Hauteurs.SetNumUninitialized(Relief.Taille * Relief.Taille);
 	FMemory::Memcpy(Relief.Hauteurs.GetData(), Brut.GetData(), Relief.Hauteurs.Num() * sizeof(uint16));
 
+	// --- Terrassement -------------------------------------------------------------------------
+	if (!FParse::Param(*Params, TEXT("SansTerrassement")))
+	{
+		FTerrassement Terrassement(Relief);
+		const TArray<TSharedPtr<FJsonValue>>* Liste = nullptr;
+		if (Plan->TryGetArrayField(TEXT("routes"), Liste))
+		{
+			for (const TSharedPtr<FJsonValue>& Valeur : *Liste)
+			{
+				TArray<FVector> Trace;
+				if (LirePoints(Valeur->AsObject(), TEXT("points"), Trace) && Trace.Num() >= 2)
+				{
+					Terrassement.Route(Trace, Valeur->AsObject()->GetNumberField(TEXT("largeur_cm")));
+				}
+			}
+		}
+		if (Plan->TryGetArrayField(TEXT("batiments"), Liste))
+		{
+			for (const TSharedPtr<FJsonValue>& Valeur : *Liste)
+			{
+				TArray<FVector2D> Emprise;
+				double Sommet = 0.0;
+				if (LireEmprise(Valeur->AsObject(), Emprise, Sommet))
+				{
+					Terrassement.Batiment(Emprise, Valeur->AsObject()->GetNumberField(TEXT("sol_cm")));
+				}
+			}
+		}
+		Terrassement.Appliquer();
+	}
+
 	// 2 x 2 sections de 63 quads par composant, comme l'indique le LISEZMOI de l'export.
 	constexpr int32 QuadsParSection = 63;
 	constexpr int32 SectionsParComposant = 2;
@@ -577,33 +844,11 @@ int32 UImportQuartierCommandlet::Main(const FString& Params)
 		for (const TSharedPtr<FJsonValue>& Valeur : *Batiments)
 		{
 			const TSharedPtr<FJsonObject> Batiment = Valeur->AsObject();
-			TArray<FVector> Points;
-			if (!LirePoints(Batiment, TEXT("points"), Points))
-			{
-				continue;
-			}
 			TArray<FVector2D> Emprise;
-			double Sommet = -UE_BIG_NUMBER;
-			for (const FVector& P : Points)
-			{
-				const FVector2D Q(P);
-				if (Emprise.Num() == 0 || !Emprise.Last().Equals(Q, 1.0))
-				{
-					Emprise.Add(Q);
-				}
-				Sommet = FMath::Max(Sommet, P.Z);
-			}
-			if (Emprise.Num() > 1 && Emprise[0].Equals(Emprise.Last(), 1.0))
-			{
-				Emprise.Pop();
-			}
-			if (Emprise.Num() < 3)
+			double Sommet = 0.0;
+			if (!LireEmprise(Batiment, Emprise, Sommet))
 			{
 				continue;
-			}
-			if (AireSignee(Emprise) < 0.0)
-			{
-				Algo::Reverse(Emprise);
 			}
 
 			const int64 Id = int64(Batiment->GetNumberField(TEXT("id")));
